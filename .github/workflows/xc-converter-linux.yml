@@ -1,0 +1,159 @@
+# 编译 ofd-converter 的 Linux 静态版（amd64 / arm64），给信创系统用。
+# 只能手动触发；不改上游源码，不发布任何东西，产物在本次运行的 Artifacts 里。
+name: xc-converter-linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '上游版本标签'
+        type: string
+        required: true
+        default: 'v0.3.2'
+      commit:
+        description: '该标签对应的提交号（40 位，用来核对源码没有被换过）'
+        type: string
+        required: true
+        default: 'bc9adbf8bedfd9f05c0e7a519ad28351a17ecec3'
+      go:
+        description: 'Go 版本（与上游官方包一致）'
+        type: string
+        required: true
+        default: '1.27.5'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            machine: 'Advanced Micro Devices X86-64'
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            machine: 'AArch64'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ inputs.commit }}
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      GOTOOLCHAIN: local
+    steps:
+      # 本 Fork 只提供流程文件和测试样本
+      - uses: actions/checkout@v7
+        with:
+          path: ci
+          persist-credentials: false
+
+      # 源码直接取上游的标签，不依赖 Fork 有没有同步标签、main 有没有改动
+      - uses: actions/checkout@v7
+        with:
+          repository: zc310/ofd
+          ref: refs/tags/${{ inputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - name: 核对源码版本
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "标签格式不对：$TAG" >&2; exit 1; }
+          VER="${TAG#v}"
+          got="$(git -C src rev-parse HEAD)"
+          [ "$got" = "$COMMIT" ] || { echo "提交号不符：实际 $got，应为 $COMMIT" >&2; exit 1; }
+          grep -qx "VERSION ?= $VER" src/Makefile || { echo "Makefile 里的版本不是 $VER" >&2; exit 1; }
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "NAME=ofd-converter-$VER-linux-$ARCH-static" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go }}
+          cache-dependency-path: src/go.sum
+
+      # 参数与上游 Makefile 一致，只是两个架构都关掉 CGO。产物放在 src 外面，保持源码目录干净
+      - name: 编译
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          GOAMD64: v1
+          GOARM64: v8.0
+        run: |
+          set -euo pipefail
+          mkdir -p out/ofd-converter
+          cd src
+          go version
+          go build -mod=readonly -buildvcs=true -trimpath \
+            -ldflags "-s -w -X github.com/zc310/ofd/internal/version.Version=$VER" \
+            -o ../out/ofd-converter/ofd-converter ./cmd/ofd-converter
+          [ -z "$(git status --porcelain)" ] || { git status --short; echo "编译改动了源码目录" >&2; exit 1; }
+
+      - name: 静态检查
+        run: |
+          set -euo pipefail
+          exe=out/ofd-converter/ofd-converter
+          LC_ALL=C readelf -h "$exe" | tee /tmp/h.txt
+          LC_ALL=C readelf -lW "$exe" | tee /tmp/l.txt
+          grep -qF "$MACHINE" /tmp/h.txt || { echo "架构不对" >&2; exit 1; }
+          if grep -qE '\b(INTERP|DYNAMIC)\b' /tmp/l.txt; then echo "不是静态程序" >&2; exit 1; fi
+          if grep -qaE 'GLIBC_[0-9]' "$exe"; then echo "程序里出现了 GLIBC 版本要求" >&2; exit 1; fi
+          go version -m "$exe" > out/buildinfo.txt
+          grep -E '^\s+build' out/buildinfo.txt
+          for want in "CGO_ENABLED=0" "GOOS=linux" "GOARCH=$ARCH" "vcs.revision=$COMMIT" "vcs.modified=false"; do
+            grep -qF "$want" out/buildinfo.txt || { echo "编译信息里没有 $want" >&2; exit 1; }
+          done
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          d=out/ofd-converter
+          cp src/cmd/ofd-converter/README.md src/LICENSE src/NOTICE src/THIRD-PARTY-LICENSES src/DISCLAIMER.md "$d/"
+          cp src/internal/cidmap/NOTICE "$d/ADOBE-GB1-NOTICE"
+          cp src/internal/thirdparty/canvas/LICENSE.md "$d/CANVAS-LICENSE.md"
+          cp src/internal/thirdparty/font/LICENSE.md "$d/FONT-LICENSE.md"
+          {
+            echo "源码：https://github.com/zc310/ofd  标签 $TAG  提交 $COMMIT（未修改）"
+            echo "编译：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            cat out/buildinfo.txt
+          } > "$d/BUILD-INFO.txt"
+          chmod 755 "$d/ofd-converter"
+          mkdir -p dist
+          tar -C out --owner=0 --group=0 --numeric-owner -czf "dist/$NAME.tar.gz" ofd-converter
+          tar -tvzf "dist/$NAME.tar.gz"
+          (cd dist && sha256sum "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256")
+
+      # 测的是最终的包：在老系统的空容器里、断网解包并真的转换文件。
+      # ubuntu:16.04 = glibc 2.23（银河麒麟 V10 2020 那一代）；debian:10 = glibc 2.28（统信 UOS V20 那一代）
+      - name: 老系统里实际运行
+        run: |
+          set -euo pipefail
+          for img in ubuntu:16.04 debian:10; do
+            for i in 1 2 3; do docker pull -q "$img" && break; [ "$i" = 3 ] && exit 1; sleep 20; done
+            echo "::group::$img"
+            docker run --rm --network none \
+              -v "$PWD/dist:/dist:ro" -v "$PWD/ci/.github/xc-smoke:/smoke:ro" \
+              -e NAME -e VER "$img" sh -eu -c '
+                uname -m; ldd --version | head -1
+                mkdir /tmp/x; tar -C /tmp/x -xzf "/dist/$NAME.tar.gz"
+                sh /smoke/smoke.sh /tmp/x/ofd-converter/ofd-converter /smoke "$VER"
+              '
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ofd-converter-linux-${{ matrix.arch }}-static
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
